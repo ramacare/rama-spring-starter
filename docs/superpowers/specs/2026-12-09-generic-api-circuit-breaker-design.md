@@ -1,7 +1,7 @@
 # GenericApiService Circuit Breaker — Design
 
 **Date:** 2026-12-09
-**Status:** Draft, awaiting approval
+**Status:** Approved 2026-12-09; implemented on `68-generic-api-circuit-breaker`, backported on `fix/68-generic-api-circuit-breaker-4.4.x`
 **Issue:** starter#68 (follows #66)
 
 ## Intent
@@ -167,10 +167,12 @@ an upstream one, and never touches the breaker. Permission is acquired immediate
    consumer code that inspects the response exception (DOPA, X-ray) sees no difference.
 
 **No answer** (decision: the user chose "count only no-answer / slow", over "all 5xx" and
-"configurable status set") means: a `WebClientRequestException` (connect refused or timed out,
-connection reset, Reactor Netty's response timeout before headers), or any exception whose cause
-chain contains a timeout or connection-level I/O failure (`ReadTimeoutException`, `TimeoutException`,
-`ConnectException`, `PrematureCloseException`, or similar). HTTP status codes play no part. The
+"configurable status set") means: the cause chain contains a timeout or connection-level I/O
+failure (`ReadTimeoutException`, `TimeoutException`, `ConnectException`, `PrematureCloseException`,
+or any other `IOException`) and **no** `CodecException`. *(Amended after the final review: a
+`WebClientRequestException` alone is not enough — WebClient also wraps caller-side errors such as a
+CR/LF header value in it — and a `CodecException` means the upstream answered with a body we could
+not read, even when Jackson 2 puts an `IOException` under it.)* HTTP status codes play no part. The
 builder must prove with a test that a `rama.api.response-timeout` expiry is classified as no answer
 (it is the incident's exact failure). Classify by **cause chain**, not only by the top-level
 type: a response timeout that fires after the headers arrived surfaces as a
