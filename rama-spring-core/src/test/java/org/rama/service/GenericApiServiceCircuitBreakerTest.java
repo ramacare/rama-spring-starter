@@ -23,12 +23,14 @@ import org.rama.repository.api.ApiHeaderSetRepository;
 import org.rama.repository.api.ApiRepository;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.core.codec.DecodingException;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -120,15 +122,19 @@ class GenericApiServiceCircuitBreakerTest {
         GenericApiService service = service(TIMEOUT_SHORT, registry);
         trip(service, API_ID);
         int before = hits.get();
+        // Same registry, but a timeout longer than the 2s stall: a call that reached the network
+        // would take about 2s, so a bound well under that proves the rejection did no I/O without
+        // racing a 150ms timeout on a busy CI runner.
+        GenericApiService patient = service(Duration.ofSeconds(5), registry);
 
         long start = System.nanoTime();
-        Optional<Map<String, Object>> result = service.callApi(API_ID, null, null, null, false, MAP_TYPE);
+        Optional<Map<String, Object>> result = patient.callApi(API_ID, null, null, null, false, MAP_TYPE);
         long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
 
         assertThat(registry.circuitBreaker(API_ID).getState()).isEqualTo(CircuitBreaker.State.OPEN);
         assertThat(result).isEmpty();
         assertThat(hits.get()).isEqualTo(before);
-        assertThat(elapsedMs).as("a rejected call must not wait on the network").isLessThan(150L);
+        assertThat(elapsedMs).as("a rejected call must not wait on the network").isLessThan(1_000L);
     }
 
     @Test
@@ -205,7 +211,7 @@ class GenericApiServiceCircuitBreakerTest {
     @Test
     @Tag("TC-68-06")
     void slowSuccessfulCalls_openBreaker() {
-        CircuitBreakerRegistry registry = testRegistry();
+        CircuitBreakerRegistry registry = testRegistry(Duration.ofMillis(300));
         stubApi(API_ID, apiUrl());
         GenericApiService service = service(TIMEOUT_LONG, registry);
         upstream.set(delayed(200, 400));
@@ -220,7 +226,7 @@ class GenericApiServiceCircuitBreakerTest {
     @Test
     @Tag("TC-68-07")
     void slowServerErrors_countAsSlow() {
-        CircuitBreakerRegistry registry = testRegistry();
+        CircuitBreakerRegistry registry = testRegistry(Duration.ofMillis(300));
         stubApi(API_ID, apiUrl());
         GenericApiService service = service(TIMEOUT_LONG, registry);
         upstream.set(delayed(502, 400));
@@ -366,6 +372,36 @@ class GenericApiServiceCircuitBreakerTest {
         assertOpeningWasLoggedAsWarn();
     }
 
+    @Test
+    @Tag("TC-68-23")
+    void callerSideRequestError_doesNotCountAgainstApiId() {
+        CircuitBreakerRegistry registry = testRegistry();
+        stubApi(API_ID, apiUrl());
+        GenericApiService service = service(TIMEOUT_SHORT, registry);
+        upstream.set(status(200, OK_BODY));
+        // Netty refuses a CR/LF header value while writing the request: the caller's input is bad,
+        // the upstream was never asked.
+        Map<String, String> badHeaders = Map.of("X-Bad", "a\r\nb");
+
+        for (int i = 0; i < 8; i++) {
+            service.callApi(API_ID, null, null, badHeaders, false, MAP_TYPE);
+        }
+
+        CircuitBreaker breaker = registry.circuitBreaker(API_ID);
+        assertThat(hits.get()).isZero();
+        assertThat(breaker.getMetrics().getNumberOfFailedCalls()).isZero();
+        assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+    }
+
+    @Test
+    @Tag("TC-68-24")
+    void codecFailure_isNotNoAnswer_evenWithAnIoExceptionUnderneath() {
+        // Jackson 2 codecs put JsonProcessingException (an IOException) under the DecodingException:
+        // the upstream answered, with a body we could not read.
+        assertThat(GenericApiService.isNoAnswer(new DecodingException("bad body", new IOException("parse error")))).isFalse();
+        assertThat(GenericApiService.isNoAnswer(new IllegalStateException("wrapped", new ConnectException("refused")))).isTrue();
+    }
+
     // --- helpers -------------------------------------------------------------------------------
 
     private void assertOpeningWasLoggedAsWarn() {
@@ -375,14 +411,22 @@ class GenericApiServiceCircuitBreakerTest {
         });
     }
 
+    /**
+     * Slow threshold 2s: tests that are not about slowness must not have a probe re-open the
+     * breaker because a CI runner paused for a few hundred milliseconds.
+     */
     private static CircuitBreakerRegistry testRegistry() {
+        return testRegistry(Duration.ofSeconds(2));
+    }
+
+    private static CircuitBreakerRegistry testRegistry(Duration slowCallDurationThreshold) {
         return CircuitBreakerRegistry.of(CircuitBreakerConfig.custom()
                 .slidingWindowType(COUNT_BASED)
                 .slidingWindowSize(4)
                 .minimumNumberOfCalls(4)
                 .failureRateThreshold(50)
                 .slowCallRateThreshold(50)
-                .slowCallDurationThreshold(Duration.ofMillis(300))
+                .slowCallDurationThreshold(slowCallDurationThreshold)
                 .waitDurationInOpenState(Duration.ofMillis(200))
                 .permittedNumberOfCallsInHalfOpenState(1)
                 .build());

@@ -315,7 +315,7 @@ rama:
     circuit-breaker:                 # One breaker per api id; only no-answer and slow calls count
       enabled: true
       failure-rate-threshold: 50     # % of no-answer calls in the window that opens the breaker
-      slow-call-duration-threshold:  # Unset: follows response-timeout
+      slow-call-duration-threshold:  # Unset: follows response-timeout (0 there: nothing counts as slow)
       slow-call-rate-threshold: 50   # % of slow calls in the window that opens the breaker
       sliding-window-size: 20        # Last N calls of one api id
       minimum-number-of-calls: 10    # No decision before this many calls
@@ -631,8 +631,8 @@ same host (starter#68).
 reached, the connection drops, or it goes silent past `rama.api.response-timeout`, before or after
 the response headers — and calls slower than `slow-call-duration-threshold`. An HTTP answer of any
 status, 5xx included, is the upstream saying something, so it never counts as a failure; a slow one
-still counts as slow. A failure while preparing the request (a bad URL in the `api` row) never
-reaches the breaker.
+still counts as slow. A failure on your side never reaches the breaker either: a bad URL in the
+`api` row, a header value WebClient refuses to send, or a body that cannot be encoded or decoded.
 
 **When it opens.** Once an api id has at least `minimum-number-of-calls` in its last
 `sliding-window-size` calls and `failure-rate-threshold` % of them got no answer (or
@@ -645,7 +645,8 @@ per JVM, so each replica decides on its own.
 **Tuning.** The defaults (window 20, minimum 10, 50 %, 30 s, 3 probes) are deliberately slow to
 trip: a couple of transient timeouts on a quiet endpoint do not cut it off. Leave
 `slow-call-duration-threshold` unset so it follows `response-timeout`; if you raise the timeout for
-endpoints that are legitimately slow, the slow threshold moves with it. All api ids share one
+endpoints that are legitimately slow, the slow threshold moves with it, and with
+`response-timeout: 0` (no timeout) no call counts as slow. All api ids share one
 configuration. To replace it entirely, see [extension-points.md](extension-points.md).
 
 **During an incident**, grep for:
