@@ -8,6 +8,8 @@ import graphql.scalars.ExtendedScalars;
 import graphql.validation.rules.OnValidationErrorStrategy;
 import graphql.validation.rules.ValidationRules;
 import graphql.validation.schemawiring.ValidationSchemaWiring;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.minio.MinioClient;
 import liquibase.integration.spring.SpringLiquibase;
 import org.hibernate.boot.Metadata;
@@ -99,6 +101,7 @@ import org.rama.service.system.SystemParameterService;
 import org.rama.util.EncryptionUtil;
 import org.springframework.beans.factory.BeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurationPackages;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -136,6 +139,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import javax.sql.DataSource;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -321,12 +325,44 @@ public class RamaStarterAutoConfiguration {
         );
     }
 
+    /**
+     * One circuit breaker per api id for {@link GenericApiService#callApi} (starter#68).
+     * {@code defaultCandidate = false} keeps it out of by-type injection, so a consumer's own
+     * {@link CircuitBreakerRegistry} for unrelated work is neither made ambiguous nor shadowed. A
+     * consumer replaces this one by declaring a bean with the same name.
+     */
+    @Bean(defaultCandidate = false)
+    @ConditionalOnMissingBean(name = "ramaApiCircuitBreakerRegistry")
+    @ConditionalOnProperty(prefix = "rama.api.circuit-breaker", name = "enabled", havingValue = "true", matchIfMissing = true)
+    CircuitBreakerRegistry ramaApiCircuitBreakerRegistry(RamaStarterProperties properties) {
+        RamaStarterProperties.Api api = properties.getApi();
+        RamaStarterProperties.ApiCircuitBreaker settings = api.getCircuitBreaker();
+        Duration slowCallDurationThreshold = settings.getSlowCallDurationThreshold() != null
+                ? settings.getSlowCallDurationThreshold()
+                : api.getResponseTimeout();
+        return CircuitBreakerRegistry.of(CircuitBreakerConfig.custom()
+                .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
+                .slidingWindowSize(settings.getSlidingWindowSize())
+                .minimumNumberOfCalls(settings.getMinimumNumberOfCalls())
+                .failureRateThreshold(settings.getFailureRateThreshold())
+                .slowCallRateThreshold(settings.getSlowCallRateThreshold())
+                .slowCallDurationThreshold(slowCallDurationThreshold)
+                .waitDurationInOpenState(settings.getWaitDurationInOpenState())
+                .permittedNumberOfCallsInHalfOpenState(settings.getPermittedNumberOfCallsInHalfOpenState())
+                .build());
+    }
+
     @Bean
     @ConditionalOnMissingBean
     @ConditionalOnBean({ApiRepository.class, ApiHeaderSetRepository.class})
-    GenericApiService genericApiService(ApiRepository apiRepository, ApiHeaderSetRepository apiHeaderSetRepository, WebClient.Builder webClientBuilder, JsonMapper objectMapper, RamaStarterProperties properties) {
+    GenericApiService genericApiService(ApiRepository apiRepository, ApiHeaderSetRepository apiHeaderSetRepository, WebClient.Builder webClientBuilder, JsonMapper objectMapper, RamaStarterProperties properties,
+                                        @Qualifier("ramaApiCircuitBreakerRegistry") ObjectProvider<CircuitBreakerRegistry> circuitBreakerRegistry) {
+        // The flag wins even over a consumer bean declared under the registry's name.
+        CircuitBreakerRegistry registry = properties.getApi().getCircuitBreaker().isEnabled()
+                ? circuitBreakerRegistry.getIfAvailable()
+                : null;
         return new GenericApiService(apiRepository, apiHeaderSetRepository, webClientBuilder, objectMapper,
-                properties.getApi().getConnectTimeout(), properties.getApi().getResponseTimeout());
+                properties.getApi().getConnectTimeout(), properties.getApi().getResponseTimeout(), registry);
     }
 
     @Bean

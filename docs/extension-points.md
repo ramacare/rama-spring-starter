@@ -17,6 +17,8 @@ Most starter beans use `@ConditionalOnMissingBean`. Declare your own bean of the
 
 **`WebClient.Builder` and `GenericApiService`:** `GenericApiService` clones the builder and replaces the clone's connector with a Reactor Netty connector that carries the `rama.api.*` timeouts. Codec limits set on your builder still apply to `callApi`, but a connector you set, for example for a proxy or custom TLS, does not. Other beans that build from the builder, such as `PdfService`, keep your connector.
 
+**`ramaApiCircuitBreakerRegistry`:** the Resilience4j `CircuitBreakerRegistry` behind `GenericApiService`'s per-api-id circuit breaker (starter#68), built from `rama.api.circuit-breaker.*`. Declare a bean with that exact name to replace it — for example to use a time-based window — and `callApi` takes one breaker per api id from yours, still deciding itself what counts as a failure (no answer or slow; never an HTTP status). The starter's bean is `@Bean(defaultCandidate = false)` and matched by name, so a `CircuitBreakerRegistry` of your own under any other name is left alone and stays the one injected by type. `rama.api.circuit-breaker.enabled=false` turns the breaker off even when you declared the bean.
+
 ## Replacement Hooks (auto-wired)
 
 Extend document template processing with custom hooks. Declare either as a `@Component` and the starter collects it — `RamaStarterAutoConfiguration` gathers every `ReplacementObjectHook` and `ReplacementStringHook` bean into `ReplacementHooks`, which `ReplacementProcessor` invokes on every placeholder. No wiring on your side:

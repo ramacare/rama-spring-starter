@@ -166,6 +166,28 @@ What changes for you:
   (`signature`, `keyed`), and `IdempotencyService` takes the `idempotencyClock`. This only
   matters if you replaced one of those beans or called them directly.
 
+### Upgrading past 4.4.6 — `GenericApiService` has a circuit breaker
+
+`callApi` now keeps one circuit breaker per api id (starter#68). When an upstream endpoint stops
+answering — every call to it ending in the response timeout — callers used to wait the full
+`rama.api.response-timeout` (15 s) on every call, holding a request thread and usually a DB
+connection. After enough such calls the breaker for that api id **opens** and `callApi` answers
+immediately, without calling the upstream, for `rama.api.circuit-breaker.wait-duration-in-open-state`
+(30 s); then a few probe calls go through to see whether it has recovered.
+
+What changes for you:
+
+- **Nothing to change in calling code.** A rejected call behaves like a failed one does today:
+  `Optional.empty()`, or with `throwError=true` an `IllegalStateException` whose cause is
+  Resilience4j's `CallNotPermittedException`.
+- **HTTP error statuses never open a breaker.** Only "no answer" (connect failure, connection
+  reset, response timeout) and slow calls count, so upstreams that return business answers as
+  4xx/5xx — a 502 meaning "not found", a 503 meaning "feature off" — keep reaching your code with
+  their `WebClientResponseException` exactly as before.
+- **Other api ids are unaffected.** One slow endpoint is cut off on its own.
+- **It is on by default.** Turn it off with `rama.api.circuit-breaker.enabled=false`, or tune it —
+  see [Outbound API circuit breaker](#outbound-api-circuit-breaker).
+
 ## 1. Add the Dependency
 
 ```xml
@@ -287,6 +309,18 @@ rama:
     aspect-order: 1000               # Inside Spring Security (100–600), outside @Transactional + unordered aspects
     cors:
       augment: true                  # Inject header-name into any CorsConfigurationSource bean
+  api:                               # GenericApiService.callApi
+    connect-timeout: 3s              # TCP connect timeout
+    response-timeout: 15s            # Max interval between reads of the response (not a total deadline)
+    circuit-breaker:                 # One breaker per api id; only no-answer and slow calls count
+      enabled: true
+      failure-rate-threshold: 50     # % of no-answer calls in the window that opens the breaker
+      slow-call-duration-threshold:  # Unset: follows response-timeout
+      slow-call-rate-threshold: 50   # % of slow calls in the window that opens the breaker
+      sliding-window-size: 20        # Last N calls of one api id
+      minimum-number-of-calls: 10    # No decision before this many calls
+      wait-duration-in-open-state: 30s
+      permitted-number-of-calls-in-half-open-state: 3
 ```
 
 ## 3. Entity Pattern
@@ -586,6 +620,40 @@ spring.jackson.time-zone=Asia/Bangkok
 > The instant is always preserved. Tests that assert a literal offset in serialized output
 > should assert on the instant instead, or they will pass locally and fail on a CI runner
 > in a different zone.
+
+### Outbound API circuit breaker
+
+`GenericApiService.callApi` keeps one Resilience4j circuit breaker per api id — the id of the row
+in the `api` table — so one misbehaving endpoint is cut off without touching the others on the
+same host (starter#68).
+
+**What counts against an api id.** Only calls that get **no answer** — the upstream cannot be
+reached, the connection drops, or it goes silent past `rama.api.response-timeout`, before or after
+the response headers — and calls slower than `slow-call-duration-threshold`. An HTTP answer of any
+status, 5xx included, is the upstream saying something, so it never counts as a failure; a slow one
+still counts as slow. A failure while preparing the request (a bad URL in the `api` row) never
+reaches the breaker.
+
+**When it opens.** Once an api id has at least `minimum-number-of-calls` in its last
+`sliding-window-size` calls and `failure-rate-threshold` % of them got no answer (or
+`slow-call-rate-threshold` % were slow), its breaker opens. For `wait-duration-in-open-state`
+every call returns at once — `Optional.empty()`, or `IllegalStateException` caused by
+`CallNotPermittedException` with `throwError=true`. Then `permitted-number-of-calls-in-half-open-state`
+probe calls go through; if they succeed the breaker closes, if not it opens again. State is kept
+per JVM, so each replica decides on its own.
+
+**Tuning.** The defaults (window 20, minimum 10, 50 %, 30 s, 3 probes) are deliberately slow to
+trip: a couple of transient timeouts on a quiet endpoint do not cut it off. Leave
+`slow-call-duration-threshold` unset so it follows `response-timeout`; if you raise the timeout for
+endpoints that are legitimately slow, the slow threshold moves with it. All api ids share one
+configuration. To replace it entirely, see [extension-points.md](extension-points.md).
+
+**During an incident**, grep for:
+
+- `outcome=rejected` — a call the breaker refused (`status=null durationMs=0`); the api id is on
+  the line.
+- `Circuit breaker for API [` — state changes: WARN on `-> OPEN`, INFO on `-> HALF_OPEN` and
+  `-> CLOSED`, with the failure and slow-call rates at that moment.
 
 ## 7. Liquibase Migrations
 
