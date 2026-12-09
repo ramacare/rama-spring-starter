@@ -107,7 +107,10 @@ public class RamaStarterProperties {
         private boolean enabled = true;
         /** Open when this percentage of recorded calls in the window failed. */
         private float failureRateThreshold = 50;
-        /** A call slower than this counts as slow. Unset: follows {@code rama.api.response-timeout}. */
+        /**
+         * A call slower than this counts as slow. Unset: follows {@code rama.api.response-timeout};
+         * when that is {@code 0} (no timeout), no call counts as slow.
+         */
         private @Nullable Duration slowCallDurationThreshold;
         /** Open when this percentage of calls in the window was slow. */
         private float slowCallRateThreshold = 50;

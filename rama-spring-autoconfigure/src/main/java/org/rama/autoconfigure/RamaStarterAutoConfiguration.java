@@ -340,9 +340,18 @@ public class RamaStarterAutoConfiguration {
     CircuitBreakerRegistry ramaApiCircuitBreakerRegistry(RamaStarterProperties properties) {
         RamaStarterProperties.Api api = properties.getApi();
         RamaStarterProperties.ApiCircuitBreaker settings = api.getCircuitBreaker();
-        Duration slowCallDurationThreshold = settings.getSlowCallDurationThreshold() != null
-                ? settings.getSlowCallDurationThreshold()
-                : api.getResponseTimeout();
+        Duration responseTimeout = api.getResponseTimeout();
+        Duration slowCallDurationThreshold;
+        if (settings.getSlowCallDurationThreshold() != null) {
+            slowCallDurationThreshold = settings.getSlowCallDurationThreshold();
+        } else if (responseTimeout == null || responseTimeout.isZero() || responseTimeout.isNegative()) {
+            // No response timeout (0 to Reactor Netty): following it means no call is ever slow.
+            // Resilience4j rejects a zero threshold, which would fail startup over a property the
+            // consumer never set.
+            slowCallDurationThreshold = Duration.ofNanos(Long.MAX_VALUE);
+        } else {
+            slowCallDurationThreshold = responseTimeout;
+        }
         return CircuitBreakerRegistry.of(CircuitBreakerConfig.custom()
                 .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
                 .slidingWindowSize(settings.getSlidingWindowSize())

@@ -19,6 +19,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.core.codec.CodecException;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import org.springframework.web.util.UriComponentsBuilder;
@@ -233,18 +234,27 @@ public class GenericApiService {
      * dropped, or it went silent past the response timeout. Decided by the cause chain, because a
      * timeout that fires after the headers arrived surfaces wrapped in a response exception that
      * carries the 2xx status.
+     *
+     * <p>{@link WebClientRequestException} alone is not enough: WebClient wraps caller-side errors
+     * in it too (a CR/LF header value, no encoder for the body), and one caller's bad input must not
+     * cut the api id off for everyone. A {@link CodecException} anywhere in the chain means the
+     * upstream answered with a body we could not read — Jackson 2 codecs put an {@code IOException}
+     * under it — so it never counts.
      */
     static boolean isNoAnswer(Throwable ex) {
+        boolean transportFailure = false;
         Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Throwable current = ex; current != null && seen.add(current); current = current.getCause()) {
-            if (current instanceof WebClientRequestException
-                    || current instanceof IOException
+            if (current instanceof CodecException) {
+                return false;
+            }
+            if (current instanceof IOException
                     || current instanceof java.util.concurrent.TimeoutException
                     || current instanceof io.netty.handler.timeout.TimeoutException) {
-                return true;
+                transportFailure = true;
             }
         }
-        return false;
+        return transportFailure;
     }
 
     private static long elapsedMillis(long startNanos) {
