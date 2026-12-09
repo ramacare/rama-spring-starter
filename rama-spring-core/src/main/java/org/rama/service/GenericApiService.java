@@ -1,9 +1,13 @@
 package org.rama.service;
 
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.netty.channel.ChannelOption;
 import tools.jackson.databind.json.JsonMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NonNull;
+import org.jspecify.annotations.Nullable;
 import org.rama.entity.api.Api;
 import org.rama.entity.api.ApiHeaderSet;
 import org.rama.repository.api.ApiHeaderSetRepository;
@@ -15,10 +19,12 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientRequestException;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import org.springframework.web.util.UriComponentsBuilder;
 import reactor.netty.http.client.HttpClient;
 
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -27,6 +33,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,11 +43,28 @@ public class GenericApiService {
     private final ApiHeaderSetRepository apiHeaderSetRepository;
     private final WebClient webClient;
     private final JsonMapper objectMapper;
+    private final @Nullable CircuitBreakerRegistry circuitBreakerRegistry;
 
+    /**
+     * Creates the service without a circuit breaker: every call reaches the upstream, as before
+     * starter#68.
+     */
     public GenericApiService(ApiRepository apiRepository, ApiHeaderSetRepository apiHeaderSetRepository, WebClient.Builder webClientBuilder, JsonMapper objectMapper, Duration connectTimeout, Duration responseTimeout) {
+        this(apiRepository, apiHeaderSetRepository, webClientBuilder, objectMapper, connectTimeout, responseTimeout, null);
+    }
+
+    /**
+     * @param circuitBreakerRegistry source of one circuit breaker per api id (the breaker's name is
+     *                               the api id); {@code null} disables the breaker. Only calls that
+     *                               get no answer (connect failure, timeout, connection reset) or
+     *                               answer slowly count against an api id — an HTTP answer of any
+     *                               status means the upstream is alive. See starter#68.
+     */
+    public GenericApiService(ApiRepository apiRepository, ApiHeaderSetRepository apiHeaderSetRepository, WebClient.Builder webClientBuilder, JsonMapper objectMapper, Duration connectTimeout, Duration responseTimeout, @Nullable CircuitBreakerRegistry circuitBreakerRegistry) {
         this.apiRepository = apiRepository;
         this.apiHeaderSetRepository = apiHeaderSetRepository;
         this.objectMapper = objectMapper;
+        this.circuitBreakerRegistry = circuitBreakerRegistry;
 
         // Clone the (shared, singleton) builder before attaching the connector so the timeout
         // stays scoped to this service and never leaks into the WebClient.Builder other beans
@@ -72,6 +96,10 @@ public class GenericApiService {
         HttpMethod method = null;
         String host = null;
         long startNanos = System.nanoTime();
+        // Set only once a permission is held; every held permission ends in exactly one of
+        // onSuccess / onError / releasePermission, or a half-open breaker would wedge.
+        CircuitBreaker breaker = null;
+        boolean outcomeReported = false;
         try {
             String uri = resolveUri(api.getSourceApiUrl(), queryParams);
             URI targetUri = UriComponentsBuilder.fromUriString(uri).build(true).toUri();
@@ -80,6 +108,16 @@ public class GenericApiService {
             String contentTypeValue = finalHeaders.getOrDefault("Content-Type", MediaType.APPLICATION_JSON_VALUE);
             MediaType contentType = MediaType.parseMediaType(contentTypeValue);
             method = HttpMethod.valueOf(api.getSourceApiMethod());
+
+            // Acquired only now: a failure while preparing the request is a configuration or data
+            // problem, not an upstream one, and must not count against the api id.
+            if (circuitBreakerRegistry != null) {
+                CircuitBreaker candidate = circuitBreakerRegistry.circuitBreaker(apiId);
+                if (!candidate.tryAcquirePermission()) {
+                    throw CallNotPermittedException.createCallNotPermittedException(candidate);
+                }
+                breaker = candidate;
+            }
 
             // Restarted here because buildFinalHeaders can wait on a DB connection, and that wait
             // must not be reported as latency of the upstream host.
@@ -106,6 +144,10 @@ public class GenericApiService {
                     .retrieve()
                     .toEntity(returnType)
                     .block();
+            if (breaker != null) {
+                breaker.onSuccess(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+                outcomeReported = true;
+            }
 
             Integer status = response != null ? response.getStatusCode().value() : null;
             logApiCall(apiId, method, host, status, elapsedMillis(startNanos), "success");
@@ -114,7 +156,17 @@ public class GenericApiService {
                 return Optional.ofNullable(response.getBody());
             }
             return Optional.empty();
+        } catch (CallNotPermittedException rejected) {
+            // Thrown only by the permission check above: the upstream was never called.
+            if (throwError) {
+                throw new IllegalStateException("Error calling API " + apiId, rejected);
+            }
+            return Optional.empty();
         } catch (Exception ex) {
+            if (breaker != null && !outcomeReported) {
+                recordOutcome(breaker, ex, System.nanoTime() - startNanos);
+                outcomeReported = true;
+            }
             Integer status = ex instanceof WebClientResponseException wcre ? wcre.getStatusCode().value() : null;
             logApiCall(apiId, method, host, status, elapsedMillis(startNanos), "failure");
             log.error("API [{}] failed. host={}, exceptionType={}, message={}",
@@ -130,7 +182,46 @@ public class GenericApiService {
                 throw new IllegalStateException("Error calling API " + apiId, ex);
             }
             return Optional.empty();
+        } finally {
+            if (breaker != null && !outcomeReported) {
+                breaker.releasePermission();
+            }
         }
+    }
+
+    /**
+     * Reports a failed call to its breaker. Only "no answer" counts as an error. An HTTP error
+     * status means the upstream answered — some upstreams return business results as 5xx — so it
+     * is recorded as a success (its duration still feeds the slow-call rule). Anything else, such
+     * as a 2xx body that cannot be decoded, is neither.
+     */
+    private static void recordOutcome(CircuitBreaker breaker, Exception ex, long durationNanos) {
+        if (isNoAnswer(ex)) {
+            breaker.onError(durationNanos, TimeUnit.NANOSECONDS, ex);
+        } else if (ex instanceof WebClientResponseException response && response.getStatusCode().value() >= 400) {
+            breaker.onSuccess(durationNanos, TimeUnit.NANOSECONDS);
+        } else {
+            breaker.releasePermission();
+        }
+    }
+
+    /**
+     * Whether {@code ex} means the upstream gave no answer: it could not be reached, the connection
+     * dropped, or it went silent past the response timeout. Decided by the cause chain, because a
+     * timeout that fires after the headers arrived surfaces wrapped in a response exception that
+     * carries the 2xx status.
+     */
+    static boolean isNoAnswer(Throwable ex) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = ex; current != null && seen.add(current); current = current.getCause()) {
+            if (current instanceof WebClientRequestException
+                    || current instanceof IOException
+                    || current instanceof java.util.concurrent.TimeoutException
+                    || current instanceof io.netty.handler.timeout.TimeoutException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static long elapsedMillis(long startNanos) {
