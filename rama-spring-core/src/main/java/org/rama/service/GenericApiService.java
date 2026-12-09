@@ -65,6 +65,11 @@ public class GenericApiService {
         this.apiHeaderSetRepository = apiHeaderSetRepository;
         this.objectMapper = objectMapper;
         this.circuitBreakerRegistry = circuitBreakerRegistry;
+        if (circuitBreakerRegistry != null) {
+            // Also the breakers a consumer-supplied registry already holds, not only future ones.
+            circuitBreakerRegistry.getAllCircuitBreakers().forEach(GenericApiService::logStateTransitions);
+            circuitBreakerRegistry.getEventPublisher().onEntryAdded(event -> logStateTransitions(event.getAddedEntry()));
+        }
 
         // Clone the (shared, singleton) builder before attaching the connector so the timeout
         // stays scoped to this service and never leaks into the WebClient.Builder other beans
@@ -157,7 +162,9 @@ public class GenericApiService {
             }
             return Optional.empty();
         } catch (CallNotPermittedException rejected) {
-            // Thrown only by the permission check above: the upstream was never called.
+            // Thrown only by the permission check above: the upstream was never called. No ERROR
+            // line — during an outage it would be one per call.
+            logApiCall(apiId, method, host, null, 0L, "rejected");
             if (throwError) {
                 throw new IllegalStateException("Error calling API " + apiId, rejected);
             }
@@ -187,6 +194,22 @@ public class GenericApiService {
                 breaker.releasePermission();
             }
         }
+    }
+
+    /** WARN when a breaker starts rejecting calls for its api id, INFO for every other state change. */
+    private static void logStateTransitions(CircuitBreaker breaker) {
+        breaker.getEventPublisher().onStateTransition(event -> {
+            CircuitBreaker.StateTransition transition = event.getStateTransition();
+            CircuitBreaker.State to = transition.getToState();
+            CircuitBreaker.Metrics metrics = breaker.getMetrics();
+            String format = "Circuit breaker for API [{}] {} -> {} (failureRate={}%, slowCallRate={}%)";
+            Object[] args = {breaker.getName(), transition.getFromState(), to, metrics.getFailureRate(), metrics.getSlowCallRate()};
+            if (to == CircuitBreaker.State.OPEN || to == CircuitBreaker.State.FORCED_OPEN) {
+                log.warn(format, args);
+            } else {
+                log.info(format, args);
+            }
+        });
     }
 
     /**

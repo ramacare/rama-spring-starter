@@ -1,5 +1,9 @@
 package org.rama.service;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
@@ -17,6 +21,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.rama.entity.api.Api;
 import org.rama.repository.api.ApiHeaderSetRepository;
 import org.rama.repository.api.ApiRepository;
+import org.slf4j.LoggerFactory;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
@@ -71,8 +76,17 @@ class GenericApiServiceCircuitBreakerTest {
     private final AtomicInteger hits = new AtomicInteger();
     private final AtomicReference<HttpHandler> upstream = new AtomicReference<>();
 
+    private final Logger serviceLogger = (Logger) LoggerFactory.getLogger(GenericApiService.class);
+    private final ListAppender<ILoggingEvent> serviceLogs = new ListAppender<>();
+    private Level originalLogLevel;
+
     @BeforeEach
     void setUp() throws Exception {
+        originalLogLevel = serviceLogger.getLevel();
+        serviceLogger.setLevel(Level.INFO);
+        serviceLogs.start();
+        serviceLogger.addAppender(serviceLogs);
+
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         port = server.getAddress().getPort();
         // Handlers run on their own threads so server.stop(0) does not wait out a stalled handler.
@@ -88,6 +102,8 @@ class GenericApiServiceCircuitBreakerTest {
 
     @AfterEach
     void tearDown() {
+        serviceLogger.detachAppender(serviceLogs);
+        serviceLogger.setLevel(originalLogLevel);
         if (server != null) {
             server.stop(0);
         }
@@ -309,7 +325,55 @@ class GenericApiServiceCircuitBreakerTest {
         assertThat(registry.getAllCircuitBreakers()).isEmpty();
     }
 
+    @Test
+    @Tag("TC-68-14")
+    void rejectedCall_logsOutcomeRejected_andNoErrorLine() {
+        CircuitBreakerRegistry registry = testRegistry();
+        stubApi(API_ID, apiUrl());
+        GenericApiService service = service(TIMEOUT_SHORT, registry);
+        trip(service, API_ID);
+        serviceLogs.list.clear();
+
+        service.callApi(API_ID, null, null, null, false, MAP_TYPE);
+
+        assertThat(serviceLogs.list).extracting(ILoggingEvent::getFormattedMessage)
+                .anySatisfy(m -> assertThat(m).contains("apiId=" + API_ID, "status=null", "durationMs=0", "outcome=rejected"));
+        assertThat(serviceLogs.list).noneMatch(e -> e.getLevel() == Level.ERROR);
+    }
+
+    @Test
+    @Tag("TC-68-15")
+    void opening_logsWarnTransitionNamingApiId() {
+        CircuitBreakerRegistry registry = testRegistry();
+        stubApi(API_ID, apiUrl());
+        GenericApiService service = service(TIMEOUT_SHORT, registry);
+
+        trip(service, API_ID);
+
+        assertOpeningWasLoggedAsWarn();
+    }
+
+    @Test
+    @Tag("TC-68-16")
+    void breakerAlreadyInSuppliedRegistry_alsoLogsTransitions() {
+        CircuitBreakerRegistry registry = testRegistry();
+        registry.circuitBreaker(API_ID);
+        stubApi(API_ID, apiUrl());
+        GenericApiService service = service(TIMEOUT_SHORT, registry);
+
+        trip(service, API_ID);
+
+        assertOpeningWasLoggedAsWarn();
+    }
+
     // --- helpers -------------------------------------------------------------------------------
+
+    private void assertOpeningWasLoggedAsWarn() {
+        assertThat(serviceLogs.list).anySatisfy(e -> {
+            assertThat(e.getLevel()).isEqualTo(Level.WARN);
+            assertThat(e.getFormattedMessage()).contains("[" + API_ID + "]", "CLOSED -> OPEN");
+        });
+    }
 
     private static CircuitBreakerRegistry testRegistry() {
         return CircuitBreakerRegistry.of(CircuitBreakerConfig.custom()
