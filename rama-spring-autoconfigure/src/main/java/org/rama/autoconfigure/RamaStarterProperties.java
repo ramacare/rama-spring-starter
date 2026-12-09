@@ -2,6 +2,7 @@ package org.rama.autoconfigure;
 
 import lombok.Data;
 import lombok.Getter;
+import org.jspecify.annotations.Nullable;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
@@ -91,5 +92,32 @@ public class RamaStarterProperties {
         private Duration connectTimeout = Duration.ofSeconds(3);
         /** Maximum interval between network reads of the upstream response; not a limit on the whole call. */
         private Duration responseTimeout = Duration.ofSeconds(15);
+        /** Per-api-id circuit breaker for {@code callApi} (starter#68). */
+        private final ApiCircuitBreaker circuitBreaker = new ApiCircuitBreaker();
+    }
+
+    /**
+     * {@code rama.api.circuit-breaker.*}: one breaker per api id. Only calls that get no answer
+     * (connect failure, timeout, connection reset) or answer slowly count; an HTTP answer of any
+     * status means the upstream is alive. Thresholds apply to every api id.
+     */
+    @Data
+    public static class ApiCircuitBreaker {
+        /** {@code false}: no breaker at all, even if a consumer declared {@code ramaApiCircuitBreakerRegistry}. */
+        private boolean enabled = true;
+        /** Open when this percentage of recorded calls in the window failed. */
+        private float failureRateThreshold = 50;
+        /** A call slower than this counts as slow. Unset: follows {@code rama.api.response-timeout}. */
+        private @Nullable Duration slowCallDurationThreshold;
+        /** Open when this percentage of calls in the window was slow. */
+        private float slowCallRateThreshold = 50;
+        /** Count-based window: the last N calls of one api id. */
+        private int slidingWindowSize = 20;
+        /** No decision before an api id has this many calls in the window. */
+        private int minimumNumberOfCalls = 10;
+        /** Cool-down before probe calls are let through. */
+        private Duration waitDurationInOpenState = Duration.ofSeconds(30);
+        /** Probe calls let through after the cool-down; the rest are still rejected meanwhile. */
+        private int permittedNumberOfCallsInHalfOpenState = 3;
     }
 }
